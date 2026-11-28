@@ -58,10 +58,10 @@ class LtePhyEnb : public LtePhyBase
 
   public:
     ~LtePhyEnb() override;
+    void setTxPowerDbm(double txPowerDbm);
 
 };
 
 } //namespace
 
 #endif /* _LTE_AIRPHYENB_H_ */
-

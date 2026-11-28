@@ -33,6 +33,12 @@ LtePhyUe::~LtePhyUe()
     delete das_;
 }
 
+void LtePhyUe::setTxPowerDbm(double txPowerDbm)
+{
+    txPower_ = txPowerDbm;
+    ueTxPower_ = txPowerDbm;
+}
+
 void LtePhyUe::initialize(int stage)
 {
     LtePhyBase::initialize(stage);

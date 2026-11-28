@@ -168,9 +168,10 @@ class LtePhyUe : public LtePhyBase
     void recordCqi(unsigned int sample, Direction dir);
     double getAverageCqi(Direction dir);
     double getVarianceCqi(Direction dir);
+
+    void setTxPowerDbm(double txPowerDbm);
 };
 
 } //namespace
 
 #endif /* _LTE_AIRPHYUE_H_ */
-

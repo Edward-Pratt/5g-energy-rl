@@ -23,7 +23,7 @@ INCLUDE_PATH = -Igym/protobuf
 EXTRA_OBJS =
 
 # Additional libraries (-L, -l options)
-LIBS = $(LDFLAG_LIBPATH)$(INET_PROJ)/src $(LDFLAG_LIBPATH)$(SIMU5G_PROJ)/src  -lprotobuf -lzmq -lINET$(D) -lsimu5g$(D) -loppqtenv
+LIBS = $(LDFLAG_LIBPATH)$(INET_PROJ)/src $(LDFLAG_LIBPATH)$(SIMU5G_PROJ)/src  -lprotobuf -lzmq -lINET$(D) -lsimu5g$(D)
 
 # Output directory
 PROJECT_OUTPUT_DIR = ../out

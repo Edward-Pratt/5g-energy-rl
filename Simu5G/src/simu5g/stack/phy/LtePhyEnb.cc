@@ -31,6 +31,12 @@ LtePhyEnb::~LtePhyEnb()
     delete das_;
 }
 
+void LtePhyEnb::setTxPowerDbm(double txPowerDbm)
+{
+    txPower_ = txPowerDbm;
+    eNodeBtxPower_ = txPowerDbm;
+}
+
 DasFilter *LtePhyEnb::getDasFilter()
 {
     return das_;
