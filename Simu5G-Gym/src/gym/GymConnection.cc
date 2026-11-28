@@ -1,44 +1,26 @@
 //
-// GymConnection.cc  – reviewed and corrected version
+// GymConnection.cc: the gym environment's lifecycle, tick, action and ZMQ link.
+// Measurements live in GymMetrics, the reward in GymReward.
 //
 
 #include "GymConnection.h"
 #include "GymEnergyConsumer.h"
+#include "GymReward.h"
 #include "simu5g/stack/phy/LtePhyEnb.h"
-#include "simu5g/stack/phy/LtePhyUe.h"
-#include "simu5g/stack/phy/channelmodel/LteChannelModel.h"
 #include <cmath>
 #include <algorithm>
 
 Define_Module(GymConnection);
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
 
 static double safe(double x)
 {
     return std::isfinite(x) ? x : 0.0;
 }
 
-static double avgMap(const std::unordered_map<const omnetpp::cComponent *, double> &m)
-{
-    if (m.empty()) return 0.0;
-    double s = 0.0;
-    for (const auto &kv : m) s += kv.second;
-    return s / static_cast<double>(m.size());
-}
-
-static double sumMap(const std::unordered_map<const omnetpp::cComponent *, double> &m)
-{
-    double s = 0.0;
-    for (const auto &kv : m) s += kv.second;
-    return s;
-}
-
 // ── initialize ────────────────────────────────────────────────────────────────
 
 void GymConnection::initialize()
 {
-    // ── ZMQ connection ────────────────────────────────────────────────────────
     std::string host = par("host").stdstringValue();
     int         port = par("port").intValue();
 
@@ -52,6 +34,9 @@ void GymConnection::initialize()
         if (env) port = std::atoi(env);
         else throw omnetpp::cRuntimeError("Gym port not configured!");
     }
+    metricsVersion = par("metricsVersion").intValue();
+    if (metricsVersion < 1 || metricsVersion > 2)
+        throw omnetpp::cRuntimeError("metricsVersion must be 1 or 2, got %d", metricsVersion);
 
     EV_INFO << "Connecting to tcp://" << host << ":" << port << "\n";
     socket.connect("tcp://" + host + ":" + std::to_string(port));
@@ -63,183 +48,30 @@ void GymConnection::initialize()
         par("action_space").stdstringValue();
     communicate(init_request);
 
-    // ── Signal IDs ───────────────────────────────────────────────────────────
-    signals.throughput    = omnetpp::cComponent::registerSignal("voipReceivedThroughput");
-    signals.frameDelay    = omnetpp::cComponent::registerSignal("voipFrameDelay");
-    signals.jitter        = omnetpp::cComponent::registerSignal("voipJitter");
-    signals.loss          = omnetpp::cComponent::registerSignal("voipFrameLoss");
-    signals.cbrRxBytes    = omnetpp::cComponent::registerSignal("cbrReceivedBytes");
-    signals.cbrTxBytes    = omnetpp::cComponent::registerSignal("cbrGeneratedBytes");
-    signals.cbrDelay      = omnetpp::cComponent::registerSignal("cbrFrameDelay");
-    // FIX #6: register genThroughput exactly once, here.
-    signals.genThroughput = omnetpp::cComponent::registerSignal("voipGeneratedThroughput");
-    signals.sinrDl        = omnetpp::cComponent::registerSignal("rcvdSinrDl");
-    signals.sinrUl        = omnetpp::cComponent::registerSignal("rcvdSinrUl");
-    signals.measuredSinrDl = omnetpp::cComponent::registerSignal("measuredSinrDl");
-    signals.measuredSinrUl = omnetpp::cComponent::registerSignal("measuredSinrUl");
-
-    auto *top = getSystemModule();
-
-    // ── Subscribe to app signals ──────────────────────────────────────────────
-    // FIX #1 / #6: subscribe every app on every UE AND the server, and also
-    // subscribe the server's genThroughput signal on every sender app (not
-    // just app[0]).  This handles the new multi-phase / multi-UE scenarios.
-    int subscribedCount = 0;
-
-    auto subscribeApp = [&](omnetpp::cModule *app) {
-        if (!app) return;
-        app->subscribe(signals.throughput,    this);
-        app->subscribe(signals.frameDelay,    this);
-        app->subscribe(signals.jitter,        this);
-        app->subscribe(signals.loss,          this);
-        app->subscribe(signals.cbrRxBytes,    this);
-        app->subscribe(signals.cbrTxBytes,    this);
-        app->subscribe(signals.cbrDelay,      this);
-        app->subscribe(signals.genThroughput, this);  // harmless on receivers
-        ++subscribedCount;
-    };
-
-    for (int i = 0; ; ++i) {
-        auto *ue = top->getSubmodule("ue", i);
-        if (!ue) break;
-        for (int j = 0; ; ++j) {
-            auto *app = ue->getSubmodule("app", j);
-            if (!app) break;
-            subscribeApp(app);
-        }
-    }
-
-    if (auto *server = top->getSubmodule("server")) {
-        for (int j = 0; ; ++j) {
-            auto *app = server->getSubmodule("app", j);
-            if (!app) break;
-            subscribeApp(app);
-        }
-    }
-
-    if (subscribedCount == 0) {
+    int apps = metrics.subscribe(getSystemModule(), par("sinrDlPath").stringValue(),
+                                 par("sinrUlPath").stringValue());
+    if (apps == 0)
         EV_WARN << "No app modules found to subscribe. All traffic metrics will be 0.\n";
-        warnedNoVoip = true;
-    } else {
-        EV_INFO << "Subscribed to app signals on " << subscribedCount << " modules.\n";
-    }
 
-    // FIX #5: baseSampling was read but never used; removed to avoid dead code.
-    // If you need it later, re-add it and document its purpose.
-
-    // ── gNB PHY ───────────────────────────────────────────────────────────────
     const char *gnbPhyPath = par("gnbPhyPath").stringValue();
     gnbPhy = dynamic_cast<simu5g::LtePhyEnb *>(findModuleByPath(gnbPhyPath));
     if (!gnbPhy)
         EV_WARN << "gNB PHY not found at '" << gnbPhyPath << "'. TX power will not be controlled.\n";
 
-    // ── Energy consumer ───────────────────────────────────────────────────────
     const char *ecPath = par("energyConsumerPath").stringValue();
     energyConsumer = dynamic_cast<GymEnergyConsumer *>(findModuleByPath(ecPath));
     if (!energyConsumer)
         EV_WARN << "Energy consumer not found at '" << ecPath << "'.\n";
 
-    // ── Validate energy parameters at startup (FIX #4) ───────────────────────
-    // Reading them now causes an early, clear error if the NED parameter is
-    // missing, rather than a cryptic crash at runtime during the first tick.
+    // Read the energy parameters now, so a missing one fails at startup.
     (void)par("pActive").doubleValue();
     (void)par("pSleep").doubleValue();
     (void)par("pComputeBase").doubleValue();
     (void)par("pComputePerUe").doubleValue();
     (void)par("pTxCoeff").doubleValue();
 
-    // ── UE PHY modules ────────────────────────────────────────────────────────
-    for (int i = 0; ; ++i) {
-        auto *ue = top->getSubmodule("ue", i);
-        if (!ue) break;
-
-        auto tryAddPhy = [&](const char *relPath) {
-            auto *phyMod = ue->findModuleByPath(relPath);
-            if (!phyMod) return;
-            auto *uePhy = dynamic_cast<simu5g::LtePhyUe *>(phyMod);
-            if (uePhy) {
-                if (std::find(uePhys.begin(), uePhys.end(), uePhy) == uePhys.end())
-                    uePhys.push_back(uePhy);
-            }
-        };
-
-        tryAddPhy("cellularNic.phy");
-        tryAddPhy("cellularNic.nrPhy");
-    }
-
-    if (uePhys.empty())
-        EV_WARN << "No UE PHY modules found for SINR channel model discovery.\n";
-    else
-        EV_INFO << "Found " << uePhys.size() << " UE PHY module(s) "
-                   "(used for SINR subscription only, TX power not controlled).\n";
-
-    // ── SINR channel model subscription ───────────────────────────────────────
-    std::vector<omnetpp::cModule *> sinrModules;
-
-    auto addSinrModule = [&](omnetpp::cModule *mod) {
-        if (!mod) return;
-        if (std::find(sinrModules.begin(), sinrModules.end(), mod) == sinrModules.end())
-            sinrModules.push_back(mod);
-    };
-
-    // Prefer the channel model referenced by each UE PHY's parameter.
-    for (auto *uePhy : uePhys) {
-        const char *cmPath = uePhy->par("channelModelModule").stringValue();
-        if (cmPath && *cmPath) {
-            auto *cm = uePhy->findModuleByPath(cmPath);
-            if (cm) {
-                addSinrModule(cm);
-                continue;
-            }
-        }
-        // Fallback: sibling submodules.
-        auto *ue = uePhy->getParentModule();
-        if (ue) {
-            addSinrModule(ue->findModuleByPath("cellularNic.nrChannelModel[0]"));
-            addSinrModule(ue->findModuleByPath("cellularNic.channelModel[0]"));
-        }
-    }
-
-    // Second fallback: explicit ini paths.
-    if (sinrModules.empty()) {
-        const char *dlPath = par("sinrDlPath").stringValue();
-        const char *ulPath = par("sinrUlPath").stringValue();
-        if (dlPath && *dlPath) addSinrModule(findModuleByPath(dlPath));
-        if (ulPath && *ulPath) addSinrModule(findModuleByPath(ulPath));
-    }
-
-    // Third fallback: walk the whole tree.
-    if (sinrModules.empty()) {
-        std::function<void(omnetpp::cModule *)> walk = [&](omnetpp::cModule *mod) {
-            for (omnetpp::cModule::SubmoduleIterator it(mod); !it.end(); ++it) {
-                auto *sub = *it;
-                if (dynamic_cast<simu5g::LteChannelModel *>(sub))
-                    addSinrModule(sub);
-                walk(sub);
-            }
-        };
-        walk(top);
-    }
-
-    if (!sinrModules.empty()) {
-        for (auto *mod : sinrModules) {
-            mod->subscribe(signals.sinrDl,          this);
-            mod->subscribe(signals.sinrUl,          this);
-            mod->subscribe(signals.measuredSinrDl,  this);
-            mod->subscribe(signals.measuredSinrUl,  this);
-            EV_INFO << "Subscribed SINR signals on " << mod->getFullPath() << "\n";
-        }
-    } else {
-        EV_WARN << "No SINR channel model modules found. SINR observations will be 0.\n";
-    }
-
-    // ── State initialisation ──────────────────────────────────────────────────
-    lastThroughput = 0.0;
-    deliveredBits  = 0.0;
     stepEnergyJ    = 0.0;
-
-    // FIX #9: stepId reset to 1 per initialize() call so it does not drift
-    // across back-to-back episodes in the same process.
+    deliveredBits  = 0.0;
     stepId = 1;
 
     currentTxPowerDbm = par("txPowerMax").doubleValue();
@@ -247,56 +79,6 @@ void GymConnection::initialize()
 
     tick = new omnetpp::cMessage("gymTick");
     scheduleAt(omnetpp::simTime(), tick);
-}
-
-// ── Signal reception ──────────────────────────────────────────────────────────
-
-void GymConnection::receiveSignal(omnetpp::cComponent *source,
-                                  omnetpp::simsignal_t  signalID,
-                                  double value, omnetpp::cObject *)
-{
-    if      (signalID == signals.genThroughput) lastThroughput       = value;
-    else if (signalID == signals.throughput)    rxThrByComp[source]  = value;
-    else if (signalID == signals.loss)          lossByComp[source]   = value;
-    // FIX #2: double-overload handles voipFrameDelay / voipJitter.
-    // The SimTime overload below handles cbrFrameDelay only.
-    // Previously both overloads wrote to delayByComp / jitterByComp,
-    // causing the last-fired overload to silently win.
-    else if (signalID == signals.frameDelay)    delayByComp[source]  = value;
-    else if (signalID == signals.jitter)        jitterByComp[source] = value;
-    else if (signalID == signals.sinrDl  || signalID == signals.sinrUl ||
-             signalID == signals.measuredSinrDl || signalID == signals.measuredSinrUl)
-        sinrByComp[source] = value;
-}
-
-void GymConnection::receiveSignal(omnetpp::cComponent *,
-                                  omnetpp::simsignal_t  signalID,
-                                  omnetpp::intval_t value, omnetpp::cObject *)
-{
-    if      (signalID == signals.cbrRxBytes) rxBytesTotal += static_cast<double>(value);
-    else if (signalID == signals.cbrTxBytes) txBytesTotal += static_cast<double>(value);
-}
-
-void GymConnection::receiveSignal(omnetpp::cComponent *,
-                                  omnetpp::simsignal_t  signalID,
-                                  omnetpp::uintval_t value, omnetpp::cObject *)
-{
-    if      (signalID == signals.cbrRxBytes) rxBytesTotal += static_cast<double>(value);
-    else if (signalID == signals.cbrTxBytes) txBytesTotal += static_cast<double>(value);
-}
-
-void GymConnection::receiveSignal(omnetpp::cComponent *,
-                                  omnetpp::simsignal_t  signalID,
-                                  const omnetpp::SimTime &value, omnetpp::cObject *)
-{
-    // FIX #2: only CBR delay is a SimTime signal — do not touch delayByComp
-    // or jitterByComp here; those are handled in the double overload above.
-    if (signalID == signals.cbrDelay) {
-        double v = value.dbl();
-        delaySum   += v;
-        delaySqSum += v * v;
-        ++delayCount;
-    }
 }
 
 // ── Energy ────────────────────────────────────────────────────────────────────
@@ -349,163 +131,30 @@ void GymConnection::handleMessage(omnetpp::cMessage *msg)
 
     updateEnergy();
 
-    // ── Traffic metrics ───────────────────────────────────────────────────────
-    const double rxBytesDelta = rxBytesTotal - lastRxBytesTotal;
-    const double txBytesDelta = txBytesTotal - lastTxBytesTotal;
-    const bool   hasCbr       = (rxBytesDelta > 0.0) ||
-                                 (txBytesDelta > 0.0) ||
-                                 (delayCount   > 0);
-
-    double thr_cbr = 0.0, delay_cbr = 0.0, jitter_cbr = 0.0, loss_cbr = 0.0;
-
-    if (hasCbr) {
-        double rxDelta = std::max(0.0, rxBytesDelta);
-        double txDelta = std::max(0.0, txBytesDelta);
-        double dt      = par("tickInterval").doubleValue();
-
-        thr_cbr = (dt > 0.0) ? (rxDelta * 8.0 / dt) : 0.0;
-
-        if (delayCount > 0) {
-            delay_cbr      = delaySum / delayCount;
-            double meanSq  = delaySqSum / delayCount;
-            jitter_cbr     = std::sqrt(std::max(0.0, meanSq - delay_cbr * delay_cbr));
-        }
-        if (txDelta > 0.0)
-            loss_cbr = std::max(0.0, std::min(1.0, 1.0 - rxDelta / txDelta));
-
-        lastRxBytesTotal = rxBytesTotal;
-        lastTxBytesTotal = txBytesTotal;
-        delaySum = delaySqSum = 0.0;
-        delayCount = 0;
-    }
-
-    double thr_voip   = sumMap(rxThrByComp) * 8.0; // B/s → bps
-    double delay_voip = avgMap(delayByComp);
-    double jitter_voip = avgMap(jitterByComp);
-    double loss_voip  = avgMap(lossByComp);
-
-    // Combine CBR + VoIP metrics.
-    double thr    = thr_cbr + thr_voip;
-    double delay  = (delay_cbr  > 0.0 && delay_voip  > 0.0)
-                    ? (delay_cbr  + delay_voip)  / 2.0
-                    : std::max(delay_cbr,  delay_voip);
-    double jitter = (jitter_cbr > 0.0 && jitter_voip > 0.0)
-                    ? (jitter_cbr + jitter_voip) / 2.0
-                    : std::max(jitter_cbr, jitter_voip);
-    double loss   = (loss_cbr   > 0.0 && loss_voip   > 0.0)
-                    ? (loss_cbr   + loss_voip)   / 2.0
-                    : std::max(loss_cbr,   loss_voip);
-
-    // FIX #3: snapshot sinrByComp BEFORE clearing it, then check the
-    // snapshot for the warning — the original code cleared the map and
-    // then checked the (now always-empty) map, so the warning fired
-    // every single tick after the first.
-    const bool sinrEmpty = sinrByComp.empty();
-    const double sinr    = avgMap(sinrByComp);
-
-    rxThrByComp.clear();
-    delayByComp.clear();
-    jitterByComp.clear();
-    lossByComp.clear();
-    sinrByComp.clear();
-
-    if (!warnedNoSinr && sinrEmpty && omnetpp::simTime() > 0.5) {
-        EV_WARN << "No SINR samples received. Check channel model paths "
-                   "and collectSinrStatistics.\n";
-        warnedNoSinr = true;
-    }
-
-    // ── Energy ────────────────────────────────────────────────────────────────
-    const double numUe = static_cast<double>(getNumUE());
+    const double dt = par("tickInterval").doubleValue();
+    const TickSample s = metrics.take(dt, omnetpp::simTime(), par("lossDeadline").doubleValue());
+    const bool v2 = metricsVersion >= 2;
+    const double delay = v2 ? s.delayOutage : s.delay;
+    const double loss  = v2 ? s.lossFid     : s.loss;
     const double E     = stepEnergyJ;
 
-    double dt       = par("tickInterval").doubleValue();
-    double stepBits = std::max(0.0, thr) * dt;
-    deliveredBits  += stepBits;
+    deliveredBits += std::max(0.0, s.thr) * dt;
 
-    // ── Reward ────────────────────────────────────────────────────────────────
-    //
-    // Goal: minimise energy while maintaining QoS.
-    //
-    // Thresholds follow ITU-T G.131:
-    //   Delay  : <150 ms ideal, <400 ms acceptable
-    //   Loss   : <1 % excellent, <3 % acceptable
-    //   Jitter : <5 ms excellent
+    RewardInputs in{s.thr, delay, s.jitter, loss, E, omnetpp::simTime().dbl(), s.outage};
+    const double reward = gymReward(in, metricsVersion);
 
-    // --- Delay ---
-    double delay_reward;
-    if      (delay < 0.05)  delay_reward =  1.0;
-    else if (delay < 0.15)  delay_reward =  0.5;
-    else if (delay < 0.30)  delay_reward =  0.0;
-    else if (delay < 0.50)  delay_reward = -1.0 * (delay - 0.30);
-    else                    delay_reward = -1.0 - 2.0 * (delay - 0.50);
-
-    // --- Loss ---
-    double loss_reward;
-    if      (loss < 0.01)   loss_reward =  0.5;
-    else if (loss < 0.03)   loss_reward =  0.25;
-    else if (loss < 0.10)   loss_reward =  0.0;
-    else if (loss < 0.30)   loss_reward = -0.5 * loss;
-    else                    loss_reward = -2.0;
-
-    // --- Jitter ---
-    double jitter_reward;
-    if      (jitter < 0.005) jitter_reward =  0.25;
-    else if (jitter < 0.020) jitter_reward =  0.10;
-    else if (jitter < 0.050) jitter_reward =  0.0;
-    else                     jitter_reward = -0.5 * (jitter - 0.050);
-
-    // --- Energy ---
-    double energy_penalty = E / 10.0;
-
-    // --- Combine ---
-    double qos_score = delay_reward + loss_reward + jitter_reward;
-    double reward;
-    if (qos_score < -1.0)
-        reward = qos_score - 1.0;       // QoS catastrophic — ignore energy
-    else
-        reward = qos_score - energy_penalty;
-
-    // FIX #7: zero-throughput penalty is gated on being INSIDE a traffic
-    // phase.  The VarTraffic scenarios have deliberate gaps between phases
-    // (e.g. phase 1 ends at 20 s, phase 2 starts at 20 s but may not have
-    // delivered any packets yet in this tick).  We use a 1-second grace
-    // window around the known phase boundaries instead of a single
-    // global threshold.
-    auto inTrafficGap = [](double t) -> bool {
-        // Gap around phase transitions: [19.5, 20.5] and [39.5, 40.5]
-        return (t > 19.5 && t < 20.5) || (t > 39.5 && t < 40.5);
-    };
-    double simT = omnetpp::simTime().dbl();
-    if (simT > 0.5 && !inTrafficGap(simT) && thr < 1e-6)
-        reward -= 1.0;
-
-    // ── Build and send protobuf step request ──────────────────────────────────
     veinsgym::proto::Request req;
     req.set_id(stepId++);
-
     auto *step = req.mutable_step();
-    auto *box  = step->mutable_observation()->mutable_box();
-    box->add_values(safe(thr));
-    box->add_values(safe(delay));
-    box->add_values(safe(jitter));
-    box->add_values(safe(loss));
-    box->add_values(safe(numUe));
-    box->add_values(safe(E));
-    box->add_values(safe(currentTxPowerDbm));
-    box->add_values(safe(sinr));
-
+    addObservation(step->mutable_observation()->mutable_box(), s, delay, loss);
     step->mutable_reward()->mutable_box()->add_values(reward);
 
     auto reply = communicate(req);
 
-    // ── Apply action ──────────────────────────────────────────────────────────
     if (reply.payload_case() == veinsgym::proto::Reply::kAction) {
         const auto &actSpace = reply.action();
-
         if (actSpace.value_case() == veinsgym::proto::Space::kBox) {
-            double m = actSpace.box().values_size() > 0
-                       ? actSpace.box().values(0) : 0.0;
+            double m = actSpace.box().values_size() > 0 ? actSpace.box().values(0) : 0.0;
             EV_INFO << "Gym Box action: " << m << "\n";
             applyMultiplier(m);
         }
@@ -521,12 +170,22 @@ void GymConnection::handleMessage(omnetpp::cMessage *msg)
     scheduleAt(omnetpp::simTime() + par("tickInterval"), tick);
 }
 
-// ── applyMultiplier ───────────────────────────────────────────────────────────
-//
-// FIX #8: the gNB and UEs are independent power domains.
-// The gNB uses the full [txPowerMin, txPowerMax] range.
-// Each UE is limited to its own par("ueTxPower") maximum so we do not
-// accidentally overshoot the UE power budget when scaling together.
+// Version 1: thr, delay, jitter, loss, numUe, step energy, TX power, SINR.
+// Version 2: the same eight, measured as in GymMetrics.h, then offered load in bps.
+void GymConnection::addObservation(veinsgym::proto::Box *box, const TickSample &s,
+                                   double delay, double loss)
+{
+    box->add_values(safe(s.thr));
+    box->add_values(safe(delay));
+    box->add_values(safe(s.jitter));
+    box->add_values(safe(loss));
+    box->add_values(safe(static_cast<double>(getNumUE())));
+    box->add_values(safe(stepEnergyJ));
+    box->add_values(safe(currentTxPowerDbm));
+    box->add_values(safe(metricsVersion >= 2 ? s.sinrDl : s.sinr));
+    if (metricsVersion >= 2)
+        box->add_values(safe(s.offeredBps));
+}
 
 // ── applyMultiplier ───────────────────────────────────────────────────────────
 //
@@ -605,26 +264,25 @@ veinsgym::proto::Reply GymConnection::communicate(const veinsgym::proto::Request
 
 // ── Destructor / finish ───────────────────────────────────────────────────────
 
+void GymConnection::sendShutdown()
+{
+    if (shutdownSent) return;
+    veinsgym::proto::Request req;
+    *(req.mutable_shutdown()) = {};
+    communicate(req);
+    shutdownSent = true;
+}
+
 GymConnection::~GymConnection()
 {
     if (tick) {
         cancelAndDelete(tick);
         tick = nullptr;
     }
-    if (!shutdownSent) {
-        veinsgym::proto::Request req;
-        *(req.mutable_shutdown()) = {};
-        communicate(req);
-        shutdownSent = true;
-    }
+    sendShutdown();
 }
 
 void GymConnection::finish()
 {
-    if (!shutdownSent) {
-        veinsgym::proto::Request req;
-        *(req.mutable_shutdown()) = {};
-        communicate(req);
-        shutdownSent = true;
-    }
+    sendShutdown();
 }

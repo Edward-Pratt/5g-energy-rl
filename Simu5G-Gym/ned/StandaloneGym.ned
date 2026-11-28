@@ -42,7 +42,7 @@ network StandaloneGym
     submodules:
     	gym: GymConnection {
     		host	= "127.0.0.1";
-    		port = 5555;
+    		port = default(5555);
     	}
         channelControl: LteChannelControl {
             @display("p=50,25;is=s");

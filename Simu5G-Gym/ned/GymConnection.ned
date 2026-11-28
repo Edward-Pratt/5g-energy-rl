@@ -43,4 +43,6 @@ simple GymConnection {
 	string energyConsumerPath = default("gnb.energyConsumer");
 	string sinrDlPath = default(""); // optional override; leave empty for auto-detect
 	string sinrUlPath = default(""); // optional override; leave empty for auto-detect
+	int metricsVersion = default(1); // 1: the dissertation's measurements; 2: frame-id loss, outage delay, DL SINR, offered load (see GymMetrics.h)
+	double lossDeadline @unit(s) = default(100ms); // version 2: a frame not delivered within this counts as lost
 }
